@@ -646,9 +646,7 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
         _ recording: Recording
     ) {
 
-        // If this recording is currently playing,
-        // stop it and return the button to Play.
-
+        // If this recording is already playing, stop it.
         if playingURL == recording.url {
 
             audioPlayer?.stop()
@@ -658,8 +656,7 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
             return
         }
 
-        // Stop any other recording that might be playing.
-
+        // Stop anything else playing.
         audioPlayer?.stop()
         audioPlayer = nil
         playingURL = nil
@@ -668,27 +665,25 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
 
             let session = AVAudioSession.sharedInstance()
 
-            // Use the built-in iPhone speaker for playback.
-            try session.setCategory(
-                .playback,
-                mode: .default,
-                options: [.defaultToSpeaker]
-            )
-
-            try session.setActive(true)
+            // Keep the audio session in playback mode,
+            // but explicitly route audio to the built-in speaker.
+            try session.overrideOutputAudioPort(.speaker)
 
             let player = try AVAudioPlayer(
                 contentsOf: recording.url
             )
 
             player.delegate = self
-
             player.prepareToPlay()
 
             audioPlayer = player
             playingURL = recording.url
 
-            player.play()
+            if player.play() == false {
+                print("AVAudioPlayer failed to start")
+                audioPlayer = nil
+                playingURL = nil
+            }
 
         } catch {
 
@@ -697,8 +692,8 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
                 error
             )
 
-            playingURL = nil
             audioPlayer = nil
+            playingURL = nil
         }
     }
 
