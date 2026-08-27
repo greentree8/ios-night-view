@@ -7,29 +7,30 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
+            VStack(spacing: 20) {
 
-                Image(systemName: recorder.isRecording
-                      ? "record.circle.fill"
-                      : recorder.isMonitoring
-                      ? "waveform.circle.fill"
-                      : "waveform.circle")
-                    .font(.system(size: 85))
-                    .foregroundStyle(
-                        recorder.isRecording
-                        ? .red
-                        : recorder.isMonitoring
-                        ? .orange
-                        : .gray
-                    )
+                Image(systemName:
+                    recorder.isRecording
+                    ? "record.circle.fill"
+                    : recorder.isMonitoring
+                    ? "waveform.circle.fill"
+                    : "waveform.circle"
+                )
+                .font(.system(size: 75))
+                .foregroundStyle(
+                    recorder.isRecording
+                    ? .red
+                    : recorder.isMonitoring
+                    ? .orange
+                    : .gray
+                )
 
                 Text(recorder.status)
                     .font(.title2)
-                    .multilineTextAlignment(.center)
 
                 if recorder.isRecording {
                     Text(formatTime(recorder.recordingDuration))
-                        .font(.system(size: 38, weight: .medium))
+                        .font(.system(size: 36, weight: .medium))
                         .monospacedDigit()
                 }
 
@@ -40,34 +41,165 @@ struct ContentView: View {
                         recorder.startMonitoring()
                     }
                 } label: {
-                    Text(recorder.isMonitoring
-                         ? "Stop Monitoring"
-                         : "Start Monitoring")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding()
+                    Text(
+                        recorder.isMonitoring
+                        ? "Stop Monitoring"
+                        : "Start Monitoring"
+                    )
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding()
                 }
                 .buttonStyle(.borderedProminent)
 
-                Text("Silence timeout: 2 minutes")
-                    .foregroundStyle(.secondary)
+                Divider()
+
+                HStack {
+                    Text("Recordings")
+                        .font(.title3.bold())
+
+                    Spacer()
+
+                    Text("\(recorder.recordings.count)")
+                        .foregroundStyle(.secondary)
+                }
+
+                if recorder.recordings.isEmpty {
+                    ContentUnavailableView(
+                        "No Recordings",
+                        systemImage: "waveform",
+                        description: Text(
+                            "Detected recordings will appear here."
+                        )
+                    )
+                } else {
+                    List {
+                        ForEach(recorder.recordings) { recording in
+                            RecordingRow(
+                                recording: recording,
+                                recorder: recorder
+                            )
+                        }
+                        .onDelete { indexSet in
+                            recorder.deleteRecordings(at: indexSet)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
 
                 Spacer()
             }
             .padding()
             .navigationTitle("Night Voice")
+            .onAppear {
+                recorder.loadRecordings()
+            }
         }
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
         let total = Int(seconds)
-        let minutes = total / 60
-        let seconds = total % 60
-
-        return String(format: "%02d:%02d", minutes, seconds)
+        return String(
+            format: "%02d:%02d",
+            total / 60,
+            total % 60
+        )
     }
 }
 
+
+// MARK: - Recording Row
+
+struct RecordingRow: View {
+
+    let recording: Recording
+    @ObservedObject var recorder: VoiceRecorder
+
+    var body: some View {
+
+        HStack {
+
+            Button {
+                recorder.togglePlayback(recording)
+            } label: {
+                Image(
+                    systemName:
+                        recorder.playingURL == recording.url
+                        ? "stop.circle.fill"
+                        : "play.circle.fill"
+                )
+                .font(.system(size: 32))
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
+
+                Text(recording.name)
+                    .font(.headline)
+
+                Text(
+                    recording.date.formatted(
+                        date: .abbreviated,
+                        time: .shortened
+                    )
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Text(formatDuration(recording.duration))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func formatDuration(
+        _ seconds: TimeInterval
+    ) -> String {
+
+        let total = Int(seconds)
+
+        return String(
+            format: "%02d:%02d",
+            total / 60,
+            total % 60
+        )
+    }
+}
+
+
+// MARK: - Recording Model
+
+struct Recording: Identifiable {
+
+    let id = UUID()
+    let url: URL
+
+    var name: String {
+        url.deletingPathExtension().lastPathComponent
+    }
+
+    var date: Date {
+        (try? url.resourceValues(
+            forKeys: [.creationDateKey]
+        ).creationDate) ?? Date()
+    }
+
+    var duration: TimeInterval {
+
+        let asset =
+            AVURLAsset(url: url)
+
+        return CMTimeGetSeconds(
+            asset.duration
+        )
+    }
+}
+
+
+// MARK: - Voice Recorder
 
 final class VoiceRecorder: NSObject, ObservableObject {
 
@@ -75,6 +207,8 @@ final class VoiceRecorder: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var recordingDuration: TimeInterval = 0
     @Published var status = "Ready"
+    @Published var recordings: [Recording] = []
+    @Published var playingURL: URL?
 
     private let audioEngine = AVAudioEngine()
 
@@ -84,58 +218,75 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
     private var durationTimer: Timer?
 
-    // Lower number = more sensitive.
-    // We'll make this configurable later.
-    private let activityThreshold: Float = -35.0
+    private var audioPlayer: AVAudioPlayer?
 
 
-    // MARK: - Start
+    // MARK: Settings
+
+    // Lower = more sensitive.
+    // We'll make this adjustable later.
+    private let activityThreshold: Float = -35
+
+
+    // MARK: Start Monitoring
 
     func startMonitoring() {
 
         Task {
-            let permissionGranted =
-                await AVAudioApplication.requestRecordPermission()
 
-            guard permissionGranted else {
+            let permission =
+                await AVAudioApplication
+                    .requestRecordPermission()
+
+            guard permission else {
 
                 await MainActor.run {
-                    self.status = "Microphone permission denied"
+                    self.status =
+                        "Microphone permission denied"
                 }
 
                 return
             }
 
             await MainActor.run {
-                self.setupAndStartAudio()
+                self.setupAudio()
             }
         }
     }
 
 
-    // MARK: - Audio Setup
+    // MARK: Setup Audio
 
     @MainActor
-    private func setupAndStartAudio() {
+    private func setupAudio() {
 
-        let session = AVAudioSession.sharedInstance()
+        let session =
+            AVAudioSession.sharedInstance()
 
         do {
 
             try session.setCategory(
-                .record,
+                .playAndRecord,
                 mode: .measurement,
-                options: [.allowBluetoothHFP]
+                options: [
+                    .defaultToSpeaker,
+                    .allowBluetoothHFP
+                ]
             )
 
             try session.setActive(true)
 
-            let input = audioEngine.inputNode
+            let input =
+                audioEngine.inputNode
 
-            let format = input.outputFormat(forBus: 0)
+            let format =
+                input.outputFormat(forBus: 0)
 
             guard format.sampleRate > 0 else {
-                status = "Microphone is unavailable"
+
+                status =
+                    "Microphone unavailable"
+
                 return
             }
 
@@ -147,15 +298,25 @@ final class VoiceRecorder: NSObject, ObservableObject {
                 format: format
             ) { [weak self] buffer, _ in
 
-                guard let self else { return }
+                guard let self else {
+                    return
+                }
 
-                let level = self.calculateLevel(buffer)
+                // Calculate sound level.
+                let level =
+                    self.calculateLevel(buffer)
 
+                // Write audio if currently recording.
                 if self.isRecording {
+
                     do {
-                        try self.recordingFile?.write(from: buffer)
+                        try self.recordingFile?
+                            .write(from: buffer)
                     } catch {
-                        print("WRITE ERROR:", error)
+                        print(
+                            "Audio write error:",
+                            error
+                        )
                     }
                 }
 
@@ -173,39 +334,48 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
         } catch {
 
-            status = "Audio error: \(error.localizedDescription)"
+            status =
+                "Audio error: \(error.localizedDescription)"
 
-            print("AUDIO ERROR:", error)
+            print(
+                "Audio setup error:",
+                error
+            )
         }
     }
 
 
-    // MARK: - Calculate Audio Level
+    // MARK: Audio Level
 
     private func calculateLevel(
         _ buffer: AVAudioPCMBuffer
     ) -> Float {
 
         guard
-            let channelData = buffer.floatChannelData?[0],
+            let channel =
+                buffer.floatChannelData?[0],
             buffer.frameLength > 0
         else {
             return -160
         }
 
-        let frameCount = Int(buffer.frameLength)
+        let count =
+            Int(buffer.frameLength)
 
         var sum: Float = 0
 
-        for index in 0..<frameCount {
+        for i in 0..<count {
 
-            let sample = channelData[index]
+            let sample =
+                channel[i]
 
             sum += sample * sample
         }
 
         let rms =
-            sqrt(sum / Float(frameCount))
+            sqrt(
+                sum / Float(count)
+            )
 
         guard rms > 0 else {
             return -160
@@ -215,9 +385,11 @@ final class VoiceRecorder: NSObject, ObservableObject {
     }
 
 
-    // MARK: - Activity Detection
+    // MARK: Detection
 
-    private func processLevel(_ level: Float) {
+    private func processLevel(
+        _ level: Float
+    ) {
 
         guard isMonitoring else {
             return
@@ -236,17 +408,18 @@ final class VoiceRecorder: NSObject, ObservableObject {
         } else if isRecording {
 
             let silence =
-                now.timeIntervalSince(lastActivity)
+                now.timeIntervalSince(
+                    lastActivity
+                )
 
             if silence >= 120 {
-
                 stopRecording()
             }
         }
     }
 
 
-    // MARK: - Begin Recording
+    // MARK: Begin Recording
 
     private func beginRecording() {
 
@@ -261,21 +434,37 @@ final class VoiceRecorder: NSObject, ObservableObject {
             )[0]
 
         let filename =
-            "Recording-\(timestamp()).caf"
+            "Recording-\(timestamp()).m4a"
 
         let url =
-            directory.appendingPathComponent(filename)
+            directory.appendingPathComponent(
+                filename
+            )
 
-        let format =
-            audioEngine.inputNode.outputFormat(forBus: 0)
+        let settings: [String: Any] = [
+
+            AVFormatIDKey:
+                Int(kAudioFormatMPEG4AAC),
+
+            AVSampleRateKey:
+                44_100,
+
+            AVNumberOfChannelsKey:
+                1,
+
+            AVEncoderAudioQualityKey:
+                AVAudioQuality.high.rawValue
+        ]
 
         do {
 
             recordingFile =
                 try AVAudioFile(
                     forWriting: url,
-                    settings: format.settings
+                    settings: settings
                 )
+
+            lastActivity = Date()
 
             isRecording = true
 
@@ -295,22 +484,28 @@ final class VoiceRecorder: NSObject, ObservableObject {
                         return
                     }
 
-                    DispatchQueue.main.async {
-                        self.recordingDuration += 1
-                    }
+                    self.recordingDuration += 1
                 }
+
+            print(
+                "Recording started:",
+                url.path
+            )
 
         } catch {
 
             status =
-                "Could not create recording: \(error.localizedDescription)"
+                "Recording failed: \(error.localizedDescription)"
 
-            print("FILE ERROR:", error)
+            print(
+                "Recording creation error:",
+                error
+            )
         }
     }
 
 
-    // MARK: - Stop Recording
+    // MARK: Stop Recording
 
     private func stopRecording() {
 
@@ -318,56 +513,186 @@ final class VoiceRecorder: NSObject, ObservableObject {
             return
         }
 
+        let finishedURL =
+            recordingFile?.url
+
+        // Closing the AVAudioFile finalizes it.
         recordingFile = nil
 
         durationTimer?.invalidate()
         durationTimer = nil
 
         isRecording = false
-
         recordingDuration = 0
 
+        if let url = finishedURL {
+
+            print(
+                "Recording finished:",
+                url.path
+            )
+        }
+
         status = "Listening..."
+
+        loadRecordings()
     }
 
 
-    // MARK: - Stop Everything
+    // MARK: Stop Monitoring
 
     func stopMonitoring() {
+
+        if isRecording {
+            stopRecording()
+        }
+
+        audioEngine.stop()
+
+        audioEngine.inputNode.removeTap(
+            onBus: 0
+        )
+
+        recordingFile = nil
 
         durationTimer?.invalidate()
         durationTimer = nil
 
-        audioEngine.stop()
-
-        audioEngine.inputNode.removeTap(onBus: 0)
-
-        recordingFile = nil
-
         isMonitoring = false
-
         isRecording = false
 
         recordingDuration = 0
 
         status = "Ready"
 
-        try? AVAudioSession.sharedInstance().setActive(
-            false,
-            options: .notifyOthersOnDeactivation
-        )
+        try? AVAudioSession.sharedInstance()
+            .setActive(
+                false,
+                options:
+                    .notifyOthersOnDeactivation
+            )
     }
 
 
-    // MARK: - Timestamp
+    // MARK: Load Recordings
+
+    func loadRecordings() {
+
+        let directory =
+            FileManager.default.urls(
+                for: .documentDirectory,
+                in: .userDomainMask
+            )[0]
+
+        do {
+
+            let files =
+                try FileManager.default
+                    .contentsOfDirectory(
+                        at: directory,
+                        includingPropertiesForKeys:
+                            [.creationDateKey],
+                        options:
+                            [.skipsHiddenFiles]
+                    )
+
+            recordings =
+                files
+                .filter {
+                    $0.pathExtension.lowercased()
+                        == "m4a"
+                }
+                .map {
+                    Recording(url: $0)
+                }
+                .sorted {
+                    $0.date > $1.date
+                }
+
+        } catch {
+
+            print(
+                "Could not load recordings:",
+                error
+            )
+        }
+    }
+
+
+    // MARK: Delete
+
+    func deleteRecordings(
+        at offsets: IndexSet
+    ) {
+
+        for index in offsets {
+
+            let recording =
+                recordings[index]
+
+            try? FileManager.default
+                .removeItem(
+                    at: recording.url
+                )
+        }
+
+        loadRecordings()
+    }
+
+
+    // MARK: Playback
+
+    func togglePlayback(
+        _ recording: Recording
+    ) {
+
+        if playingURL == recording.url {
+
+            audioPlayer?.stop()
+
+            audioPlayer = nil
+
+            playingURL = nil
+
+            return
+        }
+
+        do {
+
+            audioPlayer =
+                try AVAudioPlayer(
+                    contentsOf:
+                        recording.url
+                )
+
+            audioPlayer?.prepareToPlay()
+            audioPlayer?.play()
+
+            playingURL =
+                recording.url
+
+        } catch {
+
+            print(
+                "Playback error:",
+                error
+            )
+        }
+    }
+
+
+    // MARK: Timestamp
 
     private func timestamp() -> String {
 
-        let formatter = DateFormatter()
+        let formatter =
+            DateFormatter()
 
         formatter.dateFormat =
             "yyyy-MM-dd-HH-mm-ss"
 
-        return formatter.string(from: Date())
+        return formatter.string(
+            from: Date()
+        )
     }
 }
