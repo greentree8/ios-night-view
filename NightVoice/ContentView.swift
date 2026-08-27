@@ -1,9 +1,3 @@
-//
-//  ContentView.swift
-//  NightVoice
-//
-//  Created by Dav Go on 8/27/26.
-//
 import SwiftUI
 import AVFoundation
 import Combine
@@ -13,14 +7,20 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 25) {
+            VStack(spacing: 24) {
 
-                Image(systemName: recorder.isMonitoring
+                Image(systemName: recorder.isRecording
+                      ? "record.circle.fill"
+                      : recorder.isMonitoring
                       ? "waveform.circle.fill"
                       : "waveform.circle")
-                    .font(.system(size: 90))
+                    .font(.system(size: 85))
                     .foregroundStyle(
-                        recorder.isMonitoring ? .red : .gray
+                        recorder.isRecording
+                        ? .red
+                        : recorder.isMonitoring
+                        ? .orange
+                        : .gray
                     )
 
                 Text(recorder.status)
@@ -28,12 +28,8 @@ struct ContentView: View {
                     .multilineTextAlignment(.center)
 
                 if recorder.isRecording {
-                    Text("RECORDING")
-                        .font(.headline)
-                        .foregroundStyle(.red)
-
-                    Text(formatDuration(recorder.recordingDuration))
-                        .font(.system(size: 40, weight: .medium))
+                    Text(formatTime(recorder.recordingDuration))
+                        .font(.system(size: 38, weight: .medium))
                         .monospacedDigit()
                 }
 
@@ -52,7 +48,9 @@ struct ContentView: View {
                         .padding()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(recorder.isMonitoring ? .gray : .red)
+
+                Text("Silence timeout: 2 minutes")
+                    .foregroundStyle(.secondary)
 
                 Spacer()
             }
@@ -61,254 +59,285 @@ struct ContentView: View {
         }
     }
 
-    private func formatDuration(_ seconds: TimeInterval) -> String {
+    private func formatTime(_ seconds: TimeInterval) -> String {
         let total = Int(seconds)
         let minutes = total / 60
         let seconds = total % 60
+
         return String(format: "%02d:%02d", minutes, seconds)
     }
 }
+
 
 final class VoiceRecorder: NSObject, ObservableObject {
 
     @Published var isMonitoring = false
     @Published var isRecording = false
-    @Published var status = "Ready"
     @Published var recordingDuration: TimeInterval = 0
+    @Published var status = "Ready"
 
     private let audioEngine = AVAudioEngine()
-    private var audioFile: AVAudioFile?
 
-    private var silenceTimer: Timer?
+    private var recordingFile: AVAudioFile?
+
+    private var lastActivity = Date()
+
     private var durationTimer: Timer?
 
-    private var lastVoiceTime = Date()
+    // Lower number = more sensitive.
+    // We'll make this configurable later.
+    private let activityThreshold: Float = -35.0
 
-    // Change this later to tune sensitivity.
-    // Lower = more sensitive.
-    private let silenceThreshold: Float = -35
+
+    // MARK: - Start
 
     func startMonitoring() {
 
-        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
+        Task {
+            let permissionGranted =
+                await AVAudioApplication.requestRecordPermission()
 
-            DispatchQueue.main.async {
+            guard permissionGranted else {
 
-                guard allowed else {
-                    self?.status = "Microphone permission denied"
-                    return
+                await MainActor.run {
+                    self.status = "Microphone permission denied"
                 }
 
-                self?.configureAudioSession()
-                self?.beginListening()
+                return
+            }
+
+            await MainActor.run {
+                self.setupAndStartAudio()
             }
         }
     }
 
-    private func configureAudioSession() {
+
+    // MARK: - Audio Setup
+
+    @MainActor
+    private func setupAndStartAudio() {
 
         let session = AVAudioSession.sharedInstance()
 
         do {
+
             try session.setCategory(
                 .record,
                 mode: .measurement,
-                options: [.allowBluetooth]
+                options: [.allowBluetoothHFP]
             )
 
             try session.setActive(true)
 
-        } catch {
-            status = "Audio setup failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func beginListening() {
-
-        let input = audioEngine.inputNode
-
-        let format = input.inputFormat(forBus: 0)
-
-        input.removeTap(onBus: 0)
-
-        input.installTap(
-            onBus: 0,
-            bufferSize: 1024,
-            format: format
-        ) { [weak self] buffer, _ in
-
-            guard let self else { return }
-
-            let level = self.audioLevel(buffer)
-
-            DispatchQueue.main.async {
-                self.processAudioLevel(level)
-            }
-        }
-
-        do {
-
-            audioEngine.prepare()
-            try audioEngine.start()
-
-            isMonitoring = true
-            status = "Listening for voices..."
-
-        } catch {
-
-            status = "Could not start microphone: \(error.localizedDescription)"
-        }
-    }
-
-    private func audioLevel(_ buffer: AVAudioPCMBuffer) -> Float {
-
-        guard let channelData = buffer.floatChannelData?[0] else {
-            return -160
-        }
-
-        let frameLength = Int(buffer.frameLength)
-
-        var sum: Float = 0
-
-        for i in 0..<frameLength {
-            let sample = channelData[i]
-            sum += sample * sample
-        }
-
-        let rms = sqrt(sum / Float(frameLength))
-
-        if rms <= 0 {
-            return -160
-        }
-
-        return 20 * log10(rms)
-    }
-
-    private func processAudioLevel(_ level: Float) {
-
-        guard isMonitoring else { return }
-
-        let now = Date()
-
-        if level > silenceThreshold {
-
-            lastVoiceTime = now
-
-            if !isRecording {
-                startRecording()
-            }
-
-        } else if isRecording {
-
-            let silenceDuration = now.timeIntervalSince(lastVoiceTime)
-
-            if silenceDuration >= 120 {
-                stopRecording()
-            }
-        }
-    }
-
-    private func startRecording() {
-
-        guard !isRecording else { return }
-
-        let recordingsDirectory =
-            FileManager.default.urls(
-                for: .documentDirectory,
-                in: .userDomainMask
-            )[0]
-
-        let filename = recordingsDirectory
-            .appendingPathComponent(
-                "Recording-\(timestamp()).m4a"
-            )
-
-        let settings = audioEngine.inputNode.outputFormat(forBus: 0).settings
-
-        do {
-
-            audioFile = try AVAudioFile(
-                forWriting: filename,
-                settings: settings
-            )
-
-            isRecording = true
-            recordingDuration = 0
-            status = "Recording..."
-
-            durationTimer?.invalidate()
-
-            durationTimer = Timer.scheduledTimer(
-                withTimeInterval: 1,
-                repeats: true
-            ) { [weak self] _ in
-
-                guard let self else { return }
-
-                self.recordingDuration += 1
-            }
-
-            // Add a second tap specifically for writing audio.
             let input = audioEngine.inputNode
+
+            let format = input.outputFormat(forBus: 0)
+
+            guard format.sampleRate > 0 else {
+                status = "Microphone is unavailable"
+                return
+            }
 
             input.removeTap(onBus: 0)
 
             input.installTap(
                 onBus: 0,
                 bufferSize: 1024,
-                format: input.inputFormat(forBus: 0)
+                format: format
             ) { [weak self] buffer, _ in
 
                 guard let self else { return }
 
-                do {
-                    try self.audioFile?.write(from: buffer)
-                } catch {
-                    print("Recording error:", error)
+                let level = self.calculateLevel(buffer)
+
+                DispatchQueue.main.async {
+                    self.processLevel(level)
                 }
             }
 
+            audioEngine.prepare()
+
+            try audioEngine.start()
+
+            isMonitoring = true
+            status = "Listening..."
+
         } catch {
 
-            status = "Recording failed: \(error.localizedDescription)"
+            status = "Audio error: \(error.localizedDescription)"
+
+            print("AUDIO ERROR:", error)
         }
     }
 
+
+    // MARK: - Calculate Audio Level
+
+    private func calculateLevel(
+        _ buffer: AVAudioPCMBuffer
+    ) -> Float {
+
+        guard
+            let channelData = buffer.floatChannelData?[0],
+            buffer.frameLength > 0
+        else {
+            return -160
+        }
+
+        let frameCount = Int(buffer.frameLength)
+
+        var sum: Float = 0
+
+        for index in 0..<frameCount {
+
+            let sample = channelData[index]
+
+            sum += sample * sample
+        }
+
+        let rms =
+            sqrt(sum / Float(frameCount))
+
+        guard rms > 0 else {
+            return -160
+        }
+
+        return 20 * log10(rms)
+    }
+
+
+    // MARK: - Activity Detection
+
+    private func processLevel(_ level: Float) {
+
+        guard isMonitoring else {
+            return
+        }
+
+        let now = Date()
+
+        if level > activityThreshold {
+
+            lastActivity = now
+
+            if !isRecording {
+                beginRecording()
+            }
+
+        } else if isRecording {
+
+            let silence =
+                now.timeIntervalSince(lastActivity)
+
+            if silence >= 120 {
+
+                stopRecording()
+            }
+        }
+    }
+
+
+    // MARK: - Begin Recording
+
+    private func beginRecording() {
+
+        guard !isRecording else {
+            return
+        }
+
+        let directory =
+            FileManager.default.urls(
+                for: .documentDirectory,
+                in: .userDomainMask
+            )[0]
+
+        let filename =
+            "Recording-\(timestamp()).caf"
+
+        let url =
+            directory.appendingPathComponent(filename)
+
+        let format =
+            audioEngine.inputNode.outputFormat(forBus: 0)
+
+        do {
+
+            recordingFile =
+                try AVAudioFile(
+                    forWriting: url,
+                    settings: format.settings
+                )
+
+            isRecording = true
+
+            recordingDuration = 0
+
+            status = "Recording..."
+
+            durationTimer?.invalidate()
+
+            durationTimer =
+                Timer.scheduledTimer(
+                    withTimeInterval: 1,
+                    repeats: true
+                ) { [weak self] _ in
+
+                    guard let self else {
+                        return
+                    }
+
+                    DispatchQueue.main.async {
+                        self.recordingDuration += 1
+                    }
+                }
+
+        } catch {
+
+            status =
+                "Could not create recording: \(error.localizedDescription)"
+
+            print("FILE ERROR:", error)
+        }
+    }
+
+
+    // MARK: - Stop Recording
+
     private func stopRecording() {
 
-        guard isRecording else { return }
+        guard isRecording else {
+            return
+        }
 
-        audioEngine.inputNode.removeTap(onBus: 0)
-
-        audioFile = nil
+        recordingFile = nil
 
         durationTimer?.invalidate()
         durationTimer = nil
 
         isRecording = false
+
         recordingDuration = 0
 
-        status = "Listening for voices..."
-
-        // Reinstall the monitoring tap.
-        beginListening()
+        status = "Listening..."
     }
+
+
+    // MARK: - Stop Everything
 
     func stopMonitoring() {
 
-        silenceTimer?.invalidate()
         durationTimer?.invalidate()
-
-        silenceTimer = nil
         durationTimer = nil
 
         audioEngine.stop()
 
         audioEngine.inputNode.removeTap(onBus: 0)
 
-        audioFile = nil
+        recordingFile = nil
 
         isMonitoring = false
+
         isRecording = false
 
         recordingDuration = 0
@@ -321,10 +350,15 @@ final class VoiceRecorder: NSObject, ObservableObject {
         )
     }
 
+
+    // MARK: - Timestamp
+
     private func timestamp() -> String {
 
         let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HH-mm-ss"
+
+        formatter.dateFormat =
+            "yyyy-MM-dd-HH-mm-ss"
 
         return formatter.string(from: Date())
     }
