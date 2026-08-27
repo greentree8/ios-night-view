@@ -151,6 +151,14 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
                 let level = self.calculateLevel(buffer)
 
+                if self.isRecording {
+                    do {
+                        try self.recordingFile?.write(from: buffer)
+                    } catch {
+                        print("WRITE ERROR:", error)
+                    }
+                }
+
                 DispatchQueue.main.async {
                     self.processLevel(level)
                 }
