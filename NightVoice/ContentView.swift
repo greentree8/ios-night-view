@@ -646,7 +646,7 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
         _ recording: Recording
     ) {
 
-        // If this recording is already playing, stop it.
+        // Stop currently playing recording.
         if playingURL == recording.url {
 
             audioPlayer?.stop()
@@ -665,13 +665,19 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
 
             let session = AVAudioSession.sharedInstance()
 
-            // Keep the audio session in playback mode,
-            // but explicitly route audio to the built-in speaker.
-            try session.overrideOutputAudioPort(.speaker)
-
-            let player = try AVAudioPlayer(
-                contentsOf: recording.url
+            // Configure the session specifically for playback.
+            try session.setCategory(
+                .playback,
+                mode: .default,
+                options: []
             )
+
+            try session.setActive(true)
+
+            let player =
+                try AVAudioPlayer(
+                    contentsOf: recording.url
+                )
 
             player.delegate = self
             player.prepareToPlay()
@@ -679,11 +685,18 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
             audioPlayer = player
             playingURL = recording.url
 
-            if player.play() == false {
-                print("AVAudioPlayer failed to start")
+            guard player.play() else {
+
+                print("AVAudioPlayer could not start")
+
                 audioPlayer = nil
                 playingURL = nil
+
+                return
             }
+
+            // Force the built-in speaker.
+            try? session.overrideOutputAudioPort(.speaker)
 
         } catch {
 
