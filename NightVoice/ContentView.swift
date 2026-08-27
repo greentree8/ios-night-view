@@ -201,7 +201,7 @@ struct Recording: Identifiable {
 
 // MARK: - Voice Recorder
 
-final class VoiceRecorder: NSObject, ObservableObject {
+final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate  {
 
     @Published var isMonitoring = false
     @Published var isRecording = false
@@ -646,30 +646,49 @@ final class VoiceRecorder: NSObject, ObservableObject {
         _ recording: Recording
     ) {
 
+        // If this recording is currently playing,
+        // stop it and return the button to Play.
+
         if playingURL == recording.url {
 
             audioPlayer?.stop()
-
             audioPlayer = nil
-
             playingURL = nil
 
             return
         }
 
+        // Stop any other recording that might be playing.
+
+        audioPlayer?.stop()
+        audioPlayer = nil
+        playingURL = nil
+
         do {
 
-            audioPlayer =
-                try AVAudioPlayer(
-                    contentsOf:
-                        recording.url
-                )
+            let session = AVAudioSession.sharedInstance()
 
-            audioPlayer?.prepareToPlay()
-            audioPlayer?.play()
+            // Use the built-in iPhone speaker for playback.
+            try session.setCategory(
+                .playback,
+                mode: .default,
+                options: [.defaultToSpeaker]
+            )
 
-            playingURL =
-                recording.url
+            try session.setActive(true)
+
+            let player = try AVAudioPlayer(
+                contentsOf: recording.url
+            )
+
+            player.delegate = self
+
+            player.prepareToPlay()
+
+            audioPlayer = player
+            playingURL = recording.url
+
+            player.play()
 
         } catch {
 
@@ -677,12 +696,26 @@ final class VoiceRecorder: NSObject, ObservableObject {
                 "Playback error:",
                 error
             )
+
+            playingURL = nil
+            audioPlayer = nil
         }
     }
 
+    // MARK: - Playback Finished
+    func audioPlayerDidFinishPlaying(
+        _ player: AVAudioPlayer,
+        successfully flag: Bool
+    ) {
 
+        DispatchQueue.main.async {
+
+            self.audioPlayer = nil
+            self.playingURL = nil
+        }
+    }
+    
     // MARK: Timestamp
-
     private func timestamp() -> String {
 
         let formatter =
