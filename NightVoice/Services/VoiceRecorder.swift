@@ -2,9 +2,12 @@ import AVFoundation
 import Combine
 
 final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    static let silenceTimeout: TimeInterval = 120
+
     @Published var isMonitoring = false
     @Published var isRecording = false
     @Published var recordingDuration: TimeInterval = 0
+    @Published private(set) var silenceTimeRemaining = VoiceRecorder.silenceTimeout
     @Published var status = "Ready"
     @Published var recordings: [Recording] = []
     @Published var playingURL: URL?
@@ -14,7 +17,13 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var recordingFile: AVAudioFile?
     private var lastActivity = Date()
     private var durationTimer: Timer?
+    private var silenceTimeoutTimer: Timer?
     private var audioPlayer: AVAudioPlayer?
+    private var currentMonitoringSessionID: Int?
+
+    private enum StorageKey {
+        static let nextMonitoringSessionID = "nextMonitoringSessionID"
+    }
 
     /// A higher sensitivity uses a lower decibel threshold, so quieter sounds can start recording.
     private var activityThreshold: Float {
@@ -28,7 +37,10 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 await MainActor.run { self.status = "Microphone permission denied" }
                 return
             }
-            await MainActor.run { self.setupAudio() }
+            await MainActor.run {
+                self.startNewMonitoringSession()
+                self.setupAudio()
+            }
         }
     }
 
@@ -39,11 +51,27 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
         recordingFile = nil
         durationTimer?.invalidate()
         durationTimer = nil
+        silenceTimeoutTimer?.invalidate()
+        silenceTimeoutTimer = nil
         isMonitoring = false
         isRecording = false
         recordingDuration = 0
+        silenceTimeRemaining = Self.silenceTimeout
+        currentMonitoringSessionID = nil
         status = "Ready"
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// Starts a recording immediately while monitoring is already active.
+    func startRecordingManually() {
+        guard isMonitoring, !isRecording else { return }
+        beginRecording()
+    }
+
+    /// Stops the current recording but keeps microphone monitoring active.
+    func stopRecordingAndResumeMonitoring() {
+        guard isMonitoring, isRecording else { return }
+        stopRecording()
     }
 
     func loadRecordings() {
@@ -175,16 +203,17 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let now = Date()
         if level > activityThreshold {
             lastActivity = now
+            silenceTimeRemaining = Self.silenceTimeout
             if !isRecording { beginRecording() }
-        } else if isRecording, now.timeIntervalSince(lastActivity) >= 120 {
-            stopRecording()
         }
     }
 
     private func beginRecording() {
         guard !isRecording else { return }
+        guard let sessionID = currentMonitoringSessionID else { return }
+
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url = directory.appendingPathComponent("Recording-\(timestamp()).m4a")
+        let url = directory.appendingPathComponent("\(sessionID)-\(timestamp()).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
             AVSampleRateKey: 44_100,
@@ -197,11 +226,13 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
             lastActivity = Date()
             isRecording = true
             recordingDuration = 0
+            silenceTimeRemaining = Self.silenceTimeout
             status = "Recording..."
             durationTimer?.invalidate()
             durationTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 self?.recordingDuration += 1
             }
+            startSilenceTimeoutTimer()
             print("Recording started:", url.path)
         } catch {
             status = "Recording failed: \(error.localizedDescription)"
@@ -215,11 +246,50 @@ final class VoiceRecorder: NSObject, ObservableObject, AVAudioPlayerDelegate {
         recordingFile = nil
         durationTimer?.invalidate()
         durationTimer = nil
+        silenceTimeoutTimer?.invalidate()
+        silenceTimeoutTimer = nil
         isRecording = false
         recordingDuration = 0
+        silenceTimeRemaining = Self.silenceTimeout
         if let finishedURL { print("Recording finished:", finishedURL.path) }
         status = "Listening..."
         loadRecordings()
+    }
+
+    private func startSilenceTimeoutTimer() {
+        silenceTimeoutTimer?.invalidate()
+        silenceTimeoutTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.25,
+            repeats: true
+        ) { [weak self] _ in
+            self?.updateSilenceTimeout()
+        }
+    }
+
+    private func updateSilenceTimeout() {
+        guard isRecording else { return }
+
+        let elapsedSilence = Date().timeIntervalSince(lastActivity)
+        let remaining = max(0, Self.silenceTimeout - elapsedSilence)
+
+        silenceTimeRemaining = remaining
+
+        if remaining == 0 {
+            stopRecording()
+        }
+    }
+
+    private func startNewMonitoringSession() {
+        let nextID = UserDefaults.standard.object(
+            forKey: StorageKey.nextMonitoringSessionID
+        ) as? Int ?? 300
+
+        currentMonitoringSessionID = nextID
+
+        UserDefaults.standard.set(
+            nextID + 1,
+            forKey: StorageKey.nextMonitoringSessionID
+        )
     }
 
     private func timestamp() -> String {
